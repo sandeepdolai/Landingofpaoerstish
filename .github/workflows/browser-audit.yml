@@ -1,0 +1,96 @@
+name: PaperStish browser audit
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Test deployed site in Chromium
+        env:
+          SITE_URL: https://sandeepdolai.github.io/Landingofpaoerstish/
+        run: |
+          mkdir -p audit
+          python - <<'PY'
+          import os, hashlib, pathlib, time
+          from urllib.request import urlopen, Request
+          from playwright.sync_api import sync_playwright, expect
+          url = os.environ['SITE_URL']
+          expected = pathlib.Path('index.html').read_bytes()
+          for attempt in range(24):
+              try:
+                  actual = urlopen(Request(url+'?audit='+str(attempt), headers={'Cache-Control':'no-cache'}), timeout=15).read()
+                  if actual == expected:
+                      print('Deployed HTML matches checked-out source', flush=True)
+                      break
+              except Exception as e:
+                  print(str(e), flush=True)
+              time.sleep(5)
+          else:
+              raise AssertionError('Live website does not match the checked-out revision')
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              for width, height in [(1440,900),(768,1024),(390,844),(320,740)]:
+                  page=browser.new_page(viewport={'width':width,'height':height}, reduced_motion='reduce')
+                  errors=[]
+                  page.on('pageerror', lambda error: errors.append(str(error)))
+                  page.goto(url, wait_until='domcontentloaded')
+                  expect(page.locator('#home')).to_be_visible()
+                  expect(page.locator('.landing-section')).to_have_count(5)
+                  expect(page.locator('h1')).to_have_count(1)
+                  expect(page.locator('.creator-card')).to_have_count(3)
+                  assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'Horizontal overflow'
+                  for section in ['features','examples','pricing','resources','home']:
+                      if width<=780:
+                          page.locator('.menu-toggle').click()
+                      page.locator('.nav-links a[href="#'+section+'"]').click()
+                      expect(page.locator('.nav-links a[href="#'+section+'"]')).to_have_class('active')
+                      expect(page.locator('#'+section)).to_be_visible()
+                      page.wait_for_function("(id) => { const r=document.getElementById(id).getBoundingClientRect(); return r.top >= -2 && r.top <= 125; }", arg=section)
+                      assert page.locator('.landing-section').count()==5
+                  page.locator('#examples .filter[data-filter="Influencers"]').click()
+                  expect(page.locator('#examples-grid .profile-card')).to_have_count(1)
+                  page.locator('#resources .filter[data-filter="Guides"]').click()
+                  expect(page.locator('#resource-grid .resource-card')).to_have_count(2)
+                  expect(page.locator('#examples .filter[data-filter="Influencers"]')).to_have_attribute('aria-pressed','true')
+                  page.locator('#search-resources').fill('typography')
+                  expect(page.locator('#resource-grid .resource-card')).to_have_count(1)
+                  page.locator('#billing').check()
+                  expect(page.locator('[data-price="1"]')).to_contain_text('/yr')
+                  page.locator('#billing').uncheck()
+                  expect(page.locator('[data-price="1"]')).to_contain_text('/m')
+                  page.locator('#home').scroll_into_view_if_needed()
+                  page.locator('#next').click()
+                  expect(page.locator('.creator-card.center')).to_contain_text('Rehan Malik')
+                  page.locator('#motion').is_disabled()
+                  page.evaluate('window.scrollTo(0,0)')
+                  page.screenshot(path=f'audit/home-{width}.png')
+                  page.goto(url+'#examples',wait_until='domcontentloaded')
+                  page.wait_for_function("document.getElementById('examples').getBoundingClientRect().top <= 125")
+                  page.goto(url+'#login',wait_until='domcontentloaded')
+                  expect(page.locator('#auth-form')).to_be_visible()
+                  page.locator('a[href="#signup"]').click()
+                  expect(page.locator('.auth-card h1')).to_contain_text('Create your')
+                  page.locator('.auth-card a[href="#home"]').click()
+                  expect(page.locator('.landing-section')).to_have_count(5)
+                  assert not errors, errors
+                  print(f'PASS {width}px: sections, anchor scroll, filters, pricing, carousel, auth routes, no JS errors',flush=True)
+                  page.close()
+              browser.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-audit
+          path: audit/
